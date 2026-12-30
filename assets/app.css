@@ -56,6 +56,10 @@
   color-scheme: dark;
   --bg: #0e0e0e;
   --ink: #ffffff;
+  --bone: #d6d2c4;
+  --traffic: var(--bone);
+  --stars: var(--bone);
+  --s1: var(--bone);
   --line: #303030;
   --line-strong: #787878;
   --muted: #a3a3a3;
@@ -72,6 +76,10 @@
     color-scheme: dark;
     --bg: #0e0e0e;
     --ink: #ffffff;
+    --bone: #d6d2c4;
+    --traffic: var(--bone);
+    --stars: var(--bone);
+    --s1: var(--bone);
     --line: #303030;
     --line-strong: #787878;
     --muted: #a3a3a3;
