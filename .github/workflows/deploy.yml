@@ -1,0 +1,130 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Runs on main go one at a time, so an older commit can never be deployed after a newer one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # This pipeline belongs to this fork only; upstream and other forks never publish or deploy.
+    if: github.repository == 'enesoglu/ghstats' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      # After stable, before nightly: the cache key includes every installed toolchain, and nightly changes daily.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: make check
+      - run: make test
+
+  build:
+    if: github.repository == 'enesoglu/ghstats' && github.ref == 'refs/heads/main'
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Listing any permission sets the rest to none, so contents: read stays for checkout.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # amd64 only (the VPS). The Dockerfile's default builder stage compiles both musl binaries on
+      # the runner with cargo-solo, so no QEMU is needed for the per-platform runtime stage.
+      # Override Dockerfile's upstream org.opencontainers.image.source label so GHCR links the
+      # package to this fork instead of vladkens/ghstats.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/enesoglu/ghstats:${{ github.sha }}
+            ghcr.io/enesoglu/ghstats:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/enesoglu/ghstats
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=ghstats
+          cache-to: type=gha,scope=ghstats,mode=max
+
+  deploy:
+    if: github.repository == 'enesoglu/ghstats' && github.ref == 'refs/heads/main'
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    environment:
+      name: production
+      url: https://stats.enesoglu.com
+    steps:
+      - name: Check deployment secrets
+        id: guard
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            if [[ -z "${!name}" ]]; then
+              echo '::warning::Deployment skipped: configure the production deployment secrets; see docs/DEPLOY.md.'
+              exit 0
+            fi
+          done
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      # One SSH connection, never retried: repeated failures would trigger fail2ban.
+      # The key can only run ghstats-deploy; the image reference is its whole input.
+      - name: Deploy this commit
+        if: steps.guard.outputs.ready == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          # Secrets set from PowerShell may contain CRLF.
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$ssh_dir/known_hosts"
+          image="ghcr.io/enesoglu/ghstats:${GITHUB_SHA}"
+          ssh -nT -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
+            -o ConnectionAttempts=1 -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "$DEPLOY_USER@$DEPLOY_HOST" "$image"
+
+      # The sign-in gate owns the public site, so a signed-out probe can only prove the edge answers;
+      # ghstats-deploy has already waited for the container's own /health before SSH returned.
+      - name: Check the public site
+        if: steps.guard.outputs.ready == 'true'
+        run: |
+          for _ in {1..6}; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 30 https://stats.enesoglu.com/) || code=
+            case "$code" in
+              2??|3??|401|403) echo "https://stats.enesoglu.com answered $code."; exit 0 ;;
+            esac
+            sleep 10
+          done
+          echo '::error::https://stats.enesoglu.com did not answer after the deploy.'
+          exit 1
