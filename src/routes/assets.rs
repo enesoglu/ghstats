@@ -2,8 +2,8 @@ use axum::extract::Path;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-// Third-party frontend libs, embedded into the binary so pages don't depend on a CDN.
-// Downloaded with `make vendor`; links carry `?v=<app version>` to bust the cache on upgrade.
+// Frontend libraries and fonts are embedded so pages don't depend on a CDN.
+// Links carry `?v=<app version>` to bust the cache on upgrade.
 const VENDOR: &[(&str, &str, &[u8])] = &[
   ("chart.umd.js", "text/javascript", include_bytes!("../../assets/vendor/chart.umd.js")),
   ("luxon.min.js", "text/javascript", include_bytes!("../../assets/vendor/luxon.min.js")),
@@ -13,6 +13,16 @@ const VENDOR: &[(&str, &str, &[u8])] = &[
     include_bytes!("../../assets/vendor/chartjs-adapter-luxon.umd.min.js"),
   ),
   ("htmx.min.js", "text/javascript", include_bytes!("../../assets/vendor/htmx.min.js")),
+  (
+    "onest-latin-wght-normal.woff2",
+    "font/woff2",
+    include_bytes!("../../assets/vendor/onest-latin-wght-normal.woff2"),
+  ),
+  (
+    "onest-latin-ext-wght-normal.woff2",
+    "font/woff2",
+    include_bytes!("../../assets/vendor/onest-latin-ext-wght-normal.woff2"),
+  ),
 ];
 
 pub fn vendor_url(file: &str) -> String {

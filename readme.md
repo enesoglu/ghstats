@@ -1,5 +1,7 @@
 # ghstats
 
+Fork of [vladkens/ghstats](https://github.com/vladkens/ghstats).
+
 <div align="center">
 
 🤩📈 Self-hosted GitHub traffic analytics with long-term history, SQLite storage,

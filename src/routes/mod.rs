@@ -56,10 +56,12 @@ pub fn asset_routes() -> Router<Arc<AppState>> {
   Router::new().route("/assets/vendor/{file}", get(assets::vendor_file))
 }
 
-pub fn html_routes() -> Router<Arc<AppState>> {
+pub fn html_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
   Router::new()
     .route("/", get(html::index))
-    .route("/sync-status", get(html::sync_status))
     .route("/cards", get(html::cards_page))
     .route("/{owner}/{repo}", get(html::repo_page))
+    .route_layer(axum::middleware::from_fn_with_state(state, html::page_errors))
+    .route("/sync-status", get(html::sync_status))
+    .fallback(html::page_not_found)
 }

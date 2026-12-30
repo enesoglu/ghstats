@@ -151,12 +151,13 @@ async fn main() -> Res {
   let brand = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
   tracing::info!("{}", brand);
 
+  let state = Arc::new(AppState::new().await?);
   let router = Router::new()
     .nest("/api", routes::api_routes())
     .merge(routes::badge_routes())
     .merge(routes::card_routes())
     .merge(routes::asset_routes())
-    .merge(routes::html_routes())
+    .merge(routes::html_routes(state.clone()))
     .layer(
       TraceLayer::new_for_http()
         .make_span_with(trace::DefaultMakeSpan::new().level(Level::INFO))
@@ -164,7 +165,6 @@ async fn main() -> Res {
     )
     .route("/health", get(health)); // do not show logs for this route
 
-  let state = Arc::new(AppState::new().await?);
   let service = router.with_state(state.clone()).into_make_service();
 
   let health_state = state.clone();

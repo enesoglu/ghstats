@@ -1,4 +1,24 @@
 (() => {
+  const deviceTheme = matchMedia('(prefers-color-scheme: dark)');
+  let chosenTheme;
+  try {
+    const saved = localStorage.getItem('ghstats-theme');
+    if (saved === 'light' || saved === 'dark') chosenTheme = saved;
+  } catch {
+    // The page can still follow the device when storage is unavailable.
+  }
+
+  const applyTheme = () => {
+    const theme = chosenTheme ?? (deviceTheme.matches ? 'dark' : 'light');
+    document.documentElement.dataset.theme = theme;
+    const button = document.querySelector('[data-theme-toggle]');
+    if (button) {
+      button.hidden = false;
+      button.setAttribute('aria-pressed', theme === 'dark');
+    }
+  };
+  applyTheme();
+
   const DAY = 864e5;
   const dt = t => luxon.DateTime.fromMillis(t, { zone: 'utc' });
   const parse = s => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10));
@@ -214,7 +234,7 @@
           boxWidth: 9,
           boxHeight: 9,
           boxPadding: 4,
-          cornerRadius: 4,
+          cornerRadius: 10,
         },
       },
       scales: {
@@ -452,7 +472,40 @@
   };
 
   // charts read colors from CSS: redraw on theme change
-  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+  deviceTheme.addEventListener('change', () => {
+    if (chosenTheme) return;
+    applyTheme();
+    render();
+  });
+  document.addEventListener('DOMContentLoaded', applyTheme);
+  document.addEventListener('htmx:load', applyTheme);
+  document.fonts?.ready.then(render);
+  document.addEventListener('click', e => {
+    if (!e.target.closest('[data-theme-toggle]')) return;
+    chosenTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    try {
+      localStorage.setItem('ghstats-theme', chosenTheme);
+    } catch {
+      // The theme remains active for this page.
+    }
+    applyTheme();
+    render();
+  });
+
+  const requestError = (e, message) => {
+    if (e.detail.elt?.id === 'sync') return;
+    const alert = document.getElementById('request_error');
+    if (alert) alert.textContent = message;
+  };
+  document.addEventListener('htmx:responseError', e => {
+    requestError(e, 'Couldn’t update this page. Try again.');
+  });
+  document.addEventListener('htmx:sendError', e => {
+    requestError(e, 'Couldn’t reach ghstats. Check your connection and try again.');
+  });
+  document.addEventListener('htmx:afterRequest', e => {
+    if (e.detail.successful) requestError(e, '');
+  });
 
   // an emptied search box leaves no "q=" in the URL
   document.addEventListener('htmx:configRequest', e => {
