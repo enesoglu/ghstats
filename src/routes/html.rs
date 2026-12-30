@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{OriginalUri, Path, Query, State};
-use axum::http::HeaderMap;
+use axum::extract::{OriginalUri, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde::Serialize;
@@ -256,6 +258,7 @@ fn layout(state: &Arc<AppState>, title: Option<&str>, left: Markup, inner: Marku
       body {
         div class="wrap" {
           header class="topbar" {
+            a class="wordmark" href="/" { (app_name) }
             (left)
 
             div class="meta" {
@@ -273,14 +276,70 @@ fn layout(state: &Arc<AppState>, title: Option<&str>, left: Markup, inner: Marku
               a class="ver" href=(version_url(app_version)) target="_blank" {
                 (format!("{} v{}", app_name, app_version))
               }
+              button type="button" class="theme-toggle" data-theme-toggle hidden
+                aria-label="Dark theme" aria-pressed="false" { span class="dot" {} }
+              a class="brand-home" href="https://enesoglu.com" { "enesoglu" }
             }
           }
 
-          main { (inner) }
+          main {
+            div id="request_error" class="request-error" role="alert" {}
+            (inner)
+          }
         }
       }
     }
   )
+}
+
+fn is_hx_request(headers: &HeaderMap) -> bool {
+  headers.get("hx-request").is_some_and(|value| value == "true")
+}
+
+pub async fn page_errors(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+  let fragment = is_hx_request(req.headers());
+  let response = next.run(req).await;
+  let status = response.status();
+  if fragment {
+    return response;
+  }
+
+  let (title, message) = match status {
+    StatusCode::NOT_FOUND => {
+      ("Repository not found", "Check the address or return to the repository list.")
+    }
+    StatusCode::BAD_REQUEST => ("Invalid request", "Check the address and try again."),
+    StatusCode::INTERNAL_SERVER_ERROR => ("Couldn’t load this page", "Try again in a moment."),
+    _ => return response,
+  };
+  error_page(&state, status, title, message)
+}
+
+pub async fn page_not_found(
+  State(state): State<Arc<AppState>>,
+  OriginalUri(uri): OriginalUri,
+  headers: HeaderMap,
+) -> Response {
+  let namespace = uri.path().trim_start_matches('/').split('/').next();
+  if is_hx_request(&headers) || matches!(namespace, Some("api" | "assets" | "badge" | "card")) {
+    return StatusCode::NOT_FOUND.into_response();
+  }
+
+  error_page(
+    &state,
+    StatusCode::NOT_FOUND,
+    "Page not found",
+    "Check the address or return to the repository list.",
+  )
+}
+
+fn error_page(state: &Arc<AppState>, status: StatusCode, title: &str, message: &str) -> Response {
+  let back = html!(a class="back" href="/" { "← Repositories" });
+  let inner = html!(section class="page-error" {
+    h1 { (title) }
+    p { (message) }
+  });
+  (status, layout(state, Some(title), back, inner)).into_response()
 }
 
 // MARK: Change
@@ -769,7 +828,8 @@ fn downloads(
 
     let mut labels: Vec<String> = top
       .iter()
-      .filter_map(|id| releases.iter().find(|x| x.release_id == *id).map(|x| x.tag.clone()))
+      .filter_map(|id| releases.iter().find(|x| x.release_id == *id))
+      .map(|x| if x.prerelease { format!("{} (pre-release)", x.tag) } else { x.tag.clone() })
       .collect();
     if other {
       labels.push(match rest {
@@ -929,7 +989,10 @@ fn releases_table(
         tbody {
           @for (idx, x) in rows.iter().enumerate() {
             tr hidden[idx >= ROWS_SHOWN] style=[fill(val(x), max)] {
-              td class="name mono" title=(x.tag) { (x.tag) }
+              td class="name mono" title=(x.tag) {
+                (x.tag)
+                @if x.prerelease { span class="badge prerelease" { "Pre-release" } }
+              }
               td class="opt2" { (x.published_at.as_deref().and_then(|x| x.get(..10)).unwrap_or_default()) }
               @if has_period { td { (num(x.period)) } }
               td { (num(x.total)) }
@@ -1212,6 +1275,11 @@ pub async fn repo_page(
       @if !tiles.is_empty() {
         div class=(format!("kpis c{}", tiles.len())) {
           @for x in &tiles { (x) }
+        }
+      } @else {
+        section class="empty-state" {
+          h2 { "No metrics yet" }
+          p { "Activity will appear here as ghstats collects it." }
         }
       }
 
@@ -1644,8 +1712,11 @@ pub async fn index(
       tbody {
         @if rows.is_empty() {
           tr {
-            td colspan=(cols.len()) class="muted" {
-              "No repositories match" @if !cur_q.is_empty() { " “" (cur_q) "”" }
+            td colspan=(cols.len()) class="empty-state" {
+              div role="status" {
+                h2 { "No repositories match" @if !cur_q.is_empty() { " “" (cur_q) "”" } }
+                p { "Try another search or check back after the next sync." }
+              }
             }
           }
         }
@@ -1683,6 +1754,7 @@ pub async fn index(
 
   let include = "#filter_sort, #filter_direction, #filter_period";
   let html = html!(
+    h1 class="page-title" { "Repositories" }
     (index_summary(&rows, p, today, &period_tip, false))
 
     div class="toolbar" {
@@ -1794,6 +1866,7 @@ pub async fn cards_page(State(state): State<Arc<AppState>>) -> HtmlRes {
   names.sort();
 
   let html = html!(
+    h1 class="page-title" { "Card builder" }
     div class="builder" {
       form id="card_form" class="card stack" data-repos=(names.join(" ")) {
         (radios("Card", "card", &CARDS, "stars"))
@@ -1950,6 +2023,58 @@ mod tests {
 
     assert!(page.starts_with("<!DOCTYPE html><html><head><meta charset=\"utf-8\">"));
     assert_eq!(page.matches("<!DOCTYPE html>").count(), 1);
+  }
+
+  #[tokio::test]
+  async fn page_not_found_respects_htmx_requests() {
+    let db = DbClient::new(&db_path("page-not-found")).await.unwrap();
+    let state = Arc::new(AppState::for_test(db, ""));
+    let app = axum::Router::new()
+      .nest("/api", crate::routes::api_routes())
+      .merge(crate::routes::html_routes(state.clone()))
+      .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    for (path, title, fragment) in [
+      ("/missing", "Page not found", ""),
+      ("/owner/repo/extra", "Page not found", ""),
+      ("/owner/repo", "Repository not found", "404 Not Found"),
+    ] {
+      let url = format!("{base_url}{path}");
+      let page = client.get(&url).send().await.unwrap();
+      assert_eq!(page.status(), StatusCode::NOT_FOUND, "{path}");
+      let page = page.text().await.unwrap();
+      assert!(page.starts_with("<!DOCTYPE html>"), "{path}: {page}");
+      assert!(page.contains(&format!("<section class=\"page-error\"><h1>{title}</h1>")));
+
+      let response = client.get(url).header("hx-request", "true").send().await.unwrap();
+      assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+      assert_eq!(response.text().await.unwrap(), fragment, "{path}");
+    }
+
+    let response = client.get(format!("{base_url}/api/missing/extra")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.text().await.unwrap().is_empty());
+    server.abort();
+  }
+
+  #[tokio::test]
+  async fn repo_header_preserves_navigation() {
+    let db = DbClient::new(&db_path("repo-header")).await.unwrap();
+    let repo = test_repo(5);
+    db.insert_repo(&repo).await.unwrap();
+    db.insert_stats(&repo, &format!("{}T00:00:00Z", ago(0)), &[]).await.unwrap();
+    let state = Arc::new(AppState::for_test(db, ""));
+    let page = get(&state, "/o/r", None).await.unwrap().into_string();
+
+    assert!(page.contains("<a class=\"wordmark\" href=\"/\">ghstats</a>"));
+    assert!(
+      page.contains("<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/\">Repos</a>")
+    );
+    assert!(!page.contains("href=\"/cards\""));
   }
 
   #[test]
@@ -2208,7 +2333,14 @@ mod tests {
       ["2025-12-01", "2026-01-10", "2026-01-14", "2026-01-15", "2026-01-17", "2026-01-21"];
     let outage = [(day("2026-04-01"), day("2026-05-17"))];
     let resumed = ["2026-03-31", "2026-04-01", "2026-06-01", "2026-06-02"];
-    let cases: [(Option<&str>, &[_], &[&str], &str, &[(&str, &str)]); 4] = [
+    type GapCase<'a> = (
+      Option<&'a str>,
+      &'a [(NaiveDate, NaiveDate)],
+      &'a [&'a str],
+      &'a str,
+      &'a [(&'a str, &'a str)],
+    );
+    let cases: [GapCase<'_>; 4] = [
       (Some("2026-01-01"), &[], &sparse, "2026-01-23", &[("2026-01-17", "2026-01-21")]),
       (None, &[], &sparse, "2026-01-23", &[]),
       (None, &[], &sparse, "2026-02-10", &[("2026-01-21", "2026-02-10")]),
@@ -2590,7 +2722,7 @@ mod tests {
       id,
       tag_name: tag.into(),
       draft: false,
-      prerelease: false,
+      prerelease: id == 7,
       published_at: Some(format!("{}T10:00:00Z", ago(40))),
       assets: vec![ReleaseAsset {
         id: id * 10,
@@ -2615,6 +2747,8 @@ mod tests {
     let page = get(&state, "/o/r?period=7d", None).await.unwrap().into_string();
     assert!(page.contains("<h2>Downloads</h2><div class=\"value\">50</div>"));
     assert!(page.contains("id=\"chart_downloads\"") && page.contains("id=\"releases_table\""));
+    assert!(page.contains("class=\"badge prerelease\">Pre-release"));
+    assert!(page.contains(" (pre-release)"), "the chart identifies the pre-release too");
     assert!(
       !page.contains("</script><b>") && page.contains("\\u003c/script\\u003e"),
       "tag stays a string"
@@ -2622,7 +2756,7 @@ mod tests {
 
     let page = get(&state, "/o/b?period=7d", None).await.unwrap().into_string();
     assert!(
-      page.contains(&format!("<h2>Downloads</h2><div class=\"value\">30</div>")),
+      page.contains("<h2>Downloads</h2><div class=\"value\">30</div>"),
       "all time while collecting"
     );
     assert!(page.contains(&format!(">collecting since {}</span>", ago(0))));

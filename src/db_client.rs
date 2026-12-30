@@ -767,7 +767,7 @@ fn downloads_cte(cond: &str) -> String {
       ), date(substr(ra.date, 1, 10), '-1 day')) THEN 0
     END)) AS delta
     FROM repos r
-    INNER JOIN repo_release_assets ra ON ra.repo_id = r.id AND ra.prerelease = FALSE
+    INNER JOIN repo_release_assets ra ON ra.repo_id = r.id
     WHERE r.hidden = FALSE AND {cond} AND ra.date >= :since
   )
   ");
@@ -785,7 +785,6 @@ fn downloads_totals_query(cond: &str, key: &str, order_by: &str) -> String {
   FROM repos r
   CROSS JOIN repo_release_assets c
     ON c.repo_id = r.id AND c.date = r.releases_synced_at AND c.current = TRUE
-      AND c.prerelease = FALSE
   LEFT JOIN (SELECT {key}, SUM(delta) AS period FROM deltas GROUP BY {key}) p ON p.{key} = c.{key}
   WHERE r.hidden = FALSE AND {cond}
   GROUP BY c.{key}
@@ -1209,7 +1208,6 @@ impl DbClient {
     FROM repos r
     CROSS JOIN repo_release_assets c
       ON c.repo_id = r.id AND c.date = r.releases_synced_at AND c.current = TRUE
-      AND c.prerelease = FALSE
     LEFT JOIN (
       SELECT asset_id, SUM(delta) AS period FROM deltas GROUP BY asset_id
     ) p ON p.asset_id = c.asset_id
@@ -1234,12 +1232,11 @@ impl DbClient {
     let qs = "
     SELECT r.id AS repo_id, SUM(c.download_count) AS total, (
       SELECT substr(MIN(a.date), 1, 10) FROM repo_release_assets a
-      WHERE a.repo_id = r.id AND a.prerelease = FALSE
+      WHERE a.repo_id = r.id
     ) AS first_day
     FROM repos r
     CROSS JOIN repo_release_assets c
       ON c.repo_id = r.id AND c.date = r.releases_synced_at AND c.current = TRUE
-        AND c.prerelease = FALSE
     WHERE r.hidden = FALSE
     GROUP BY r.id;
     ";
@@ -2088,6 +2085,43 @@ mod tests {
     let daily = db.get_downloads_daily("owner/repo").await?;
     let daily = daily.iter().map(|x| (x.date.as_str(), x.downloads)).collect::<Vec<_>>();
     assert_eq!(daily, vec![(d3.as_str(), 10)]);
+
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn current_prerelease_downloads_count_in_totals_and_history() -> Res {
+    let db = test_db("downloads-prerelease").await?;
+    let repo = sample_repo(1, "owner/repo");
+    db.insert_repo(&repo).await?;
+
+    let (d4, d3) = (days_ago(4), days_ago(3));
+    let published = d4.replace("T00", "T01");
+    let snapshots = |stable, preview| {
+      let stable = release(1, "v1.0", &published, &[(10, "app", stable)]);
+      let mut preview = release(2, "v2.0-rc", &published, &[(20, "app", preview)]);
+      preview.prerelease = true;
+      [stable, preview]
+    };
+    db.insert_release_assets(&repo, &d4, &snapshots(10, 5)).await?;
+    db.insert_release_assets(&repo, &d3, &snapshots(12, 8)).await?;
+
+    let rels = db.get_release_downloads("owner/repo", 5).await?;
+    let mut totals: Vec<_> =
+      rels.iter().map(|x| (x.release_id, x.prerelease, x.total, x.period)).collect();
+    totals.sort_unstable();
+    assert_eq!(totals, vec![(1, false, 12, 12), (2, true, 8, 8)]);
+
+    let daily = db.get_release_downloads_daily("owner/repo").await?;
+    assert!(daily.contains(&(d3[..10].to_string(), 2, 3)));
+    let repos = db.get_repos_downloads().await?;
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].total, 20);
+    let daily = db.get_repos_downloads_daily(&d3[..10]).await?;
+    assert_eq!(daily, vec![(1, d3[..10].to_string(), 5)]);
+    let assets = db.get_asset_downloads("owner/repo", 5).await?;
+    assert_eq!(assets.len(), 1);
+    assert_eq!((assets[0].total, assets[0].period), (20, 20));
 
     Ok(())
   }
