@@ -35,7 +35,8 @@ jobs:
           dev: true
 
   docker:
-    if: github.ref == 'refs/heads/main'
+    # Upstream's image pipeline; this fork builds and pushes its own image via deploy.yml instead.
+    if: github.repository == 'vladkens/ghstats' && github.ref == 'refs/heads/main'
     needs: [test]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -102,7 +103,8 @@ jobs:
           tags: ${{ steps.docker-tags.outputs.tags }}
 
   publish:
-    if: github.ref == 'refs/heads/main'
+    # Tagging and releases are upstream's; this fork never publishes them.
+    if: github.repository == 'vladkens/ghstats' && github.ref == 'refs/heads/main'
     needs: [test, docker]
     runs-on: ubuntu-latest
     permissions:
